@@ -978,11 +978,16 @@
 
     <!-- Script Interactions -->
     <script>
-        // Global Datastore State
-        let dbState = {
+        // Global Datastore State (Synced with localStorage)
+        const STORAGE_KEY = 'omnibridge_sandbox_db_v1';
+        let dbState = JSON.parse(localStorage.getItem(STORAGE_KEY)) || {
             outbound_logs: [],
             inbound_events: []
         };
+
+        function persistDbState() {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(dbState));
+        }
 
         // Home Page Architecture Handshake Animation Loop
         let bridgeAnimating = false;
@@ -1003,12 +1008,10 @@
             const tagOut = document.getElementById('tagOutbound');
             const tagIn = document.getElementById('tagInbound');
 
-            // Reset classes
             arcOut.classList.remove('firing');
             arcIn.classList.remove('firing');
-            void arcOut.offsetWidth; // Force reflow
+            void arcOut.offsetWidth;
 
-            // Step 1: Client dispatches outbound request
             incidentCounter++;
             const incNum = `INC000${incidentCounter}`;
             stepText.textContent = '1/3 · DISPATCHING REST PAYLOAD';
@@ -1019,7 +1022,6 @@
             tagOut.classList.add('active-out');
             arcOut.classList.add('firing');
 
-            // Step 2: ServiceNow authenticates & processes
             setTimeout(() => {
                 nodeClient.classList.remove('active-blue');
                 badgeClient.classList.remove('highlight-blue');
@@ -1032,7 +1034,6 @@
                 badgeSnow.classList.add('highlight-green');
             }, 1050);
 
-            // Step 3: Response returns to OmniBridge
             setTimeout(() => {
                 stepText.textContent = `3/3 · 201 CREATED (${incNum})`;
                 tagIn.textContent = `201 CREATED · ${incNum}`;
@@ -1040,7 +1041,6 @@
                 arcIn.classList.add('firing');
             }, 1750);
 
-            // Step 4: Settle back to idle
             setTimeout(() => {
                 nodeSnow.classList.remove('active-green');
                 badgeSnow.classList.remove('highlight-green');
@@ -1052,7 +1052,6 @@
             }, 2950);
         }
 
-        // Run automatically on load and every 5 seconds while on Home tab
         setTimeout(runBridgeCycle, 600);
         setInterval(() => {
             if (document.getElementById('tab-home').classList.contains('active')) {
@@ -1147,7 +1146,7 @@
             }
         }
 
-        // Outbound Auth Fields Renderer
+        // Outbound Auth Fields Renderer (Preserving exact UI structure)
         function renderOutboundAuthFields() {
             const authType = document.getElementById('outAuthType').value;
             const container = document.getElementById('outAuthContainer');
@@ -1164,7 +1163,8 @@
                     container.innerHTML = `
                         <div class="form-group">
                             <label>OAuth 2.0 Grant Type</label>
-                            <select id="auth_oauth2_grant">
+                            <select id="auth_oauth2_grant" onchange="toggleOAuth2Mode()">
+                                <option value="bearer_direct">Direct Access Token (Bearer)</option>
                                 <option value="client_credentials">Client Credentials</option>
                                 <option value="password">Password Grant</option>
                                 <option value="authorization_code">Authorization Code</option>
@@ -1173,7 +1173,11 @@
                                 <option value="workload_identity">Workload Identity Federation</option>
                             </select>
                         </div>
-                        <div class="row">
+                        <div id="oauth2TokenRow" class="form-group">
+                            <label>Bearer Access Token</label>
+                            <input type="password" id="auth_bearer_token" placeholder="Paste OAuth 2.0 access_token...">
+                        </div>
+                        <div id="oauth2CredsRow" class="row" style="display:none;">
                             <div class="form-group"><label>Client ID / Token Endpoint</label><input type="text" id="auth_client_id" placeholder="oauth_client_id..."></div>
                             <div class="form-group"><label>Client Secret</label><input type="password" id="auth_client_secret" placeholder="••••••••"></div>
                         </div>`;
@@ -1189,61 +1193,182 @@
                         </div>`;
                     break;
                 case 'mtls':
-                    container.innerHTML = `<div class="form-group"><label>Client Certificate (X.509 PEM)</label><textarea rows="2" placeholder="-----BEGIN CERTIFICATE-----\n..."></textarea></div>`;
+                    container.innerHTML = `<div class="form-group"><label>Client Certificate (X.509 PEM)</label><textarea id="auth_mtls_cert" rows="2" placeholder="-----BEGIN CERTIFICATE-----\n..."></textarea></div>`;
                     break;
                 case 'session':
                     container.innerHTML = `
                         <div class="row">
-                            <div class="form-group"><label>JSESSIONID Cookie</label><input type="text" placeholder="ABC123XYZ..."></div>
-                            <div class="form-group"><label>X-UserToken Header</label><input type="text" placeholder="token_abc..."></div>
+                            <div class="form-group"><label>JSESSIONID Cookie</label><input type="text" id="auth_jsessionid" placeholder="ABC123XYZ..."></div>
+                            <div class="form-group"><label>X-UserToken Header</label><input type="text" id="auth_usertoken" placeholder="token_abc..."></div>
                         </div>`;
                     break;
                 case 'oidc':
-                    container.innerHTML = `<div class="form-group"><label>OIDC ID Token (JWT)</label><input type="password" placeholder="eyJhbGciOiJSUzI1NiIs..."></div>`;
+                    container.innerHTML = `<div class="form-group"><label>OIDC ID Token (JWT)</label><input type="password" id="auth_oidc_token" placeholder="eyJhbGciOiJSUzI1NiIs..."></div>`;
                     break;
                 default:
                     container.innerHTML = `<div style="font-size: 12px; color: var(--text-secondary);">No authentication credentials required for this request.</div>`;
             }
         }
+
+        function toggleOAuth2Mode() {
+            const grant = document.getElementById('auth_oauth2_grant')?.value;
+            const tokenRow = document.getElementById('oauth2TokenRow');
+            const credsRow = document.getElementById('oauth2CredsRow');
+            if (!tokenRow || !credsRow) return;
+
+            if (grant === 'bearer_direct') {
+                tokenRow.style.display = 'block';
+                credsRow.style.display = 'none';
+            } else {
+                tokenRow.style.display = 'block';
+                credsRow.style.display = 'flex';
+            }
+        }
         renderOutboundAuthFields();
 
-        // Execute Outbound Request
+        // Real HMAC SHA-256 Helper via Web Crypto API
+        async function computeHmacSha256(secret, message) {
+            const enc = new TextEncoder();
+            const key = await crypto.subtle.importKey(
+                'raw',
+                enc.encode(secret),
+                { name: 'HMAC', hash: 'SHA-256' },
+                false,
+                ['sign']
+            );
+            const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
+            return Array.from(new Uint8Array(sig))
+                .map(b => b.toString(16).padStart(2, '0'))
+                .join('');
+        }
+
+        // Real Outbound Request Engine
         async function executeOutboundRequest() {
             const method = document.getElementById('outMethod').value;
-            const url = document.getElementById('outUrl').value;
+            const url = document.getElementById('outUrl').value.trim();
             const authType = document.getElementById('outAuthType').value;
+            const payloadRaw = document.getElementById('outPayload').value.trim();
             const responseBox = document.getElementById('outResponse');
 
-            setConnectionStatus('connecting', 'Connecting...');
-            responseBox.textContent = "Executing API request against ServiceNow instance...";
+            if (!url) {
+                responseBox.textContent = "Error: Target endpoint URL is required.";
+                return;
+            }
 
-            setTimeout(() => {
+            const headers = {
+                'Accept': 'application/json',
+                'Content-Type': 'application/json'
+            };
+
+            // Attach Real Authentication Headers
+            if (authType === 'basic') {
+                const user = document.getElementById('auth_user')?.value || '';
+                const pass = document.getElementById('auth_pass')?.value || '';
+                headers['Authorization'] = 'Basic ' + btoa(`${user}:${pass}`);
+            } else if (authType === 'oauth2') {
+                const token = document.getElementById('auth_bearer_token')?.value.trim() || '';
+                if (token) {
+                    headers['Authorization'] = `Bearer ${token}`;
+                }
+            } else if (authType === 'apikey') {
+                const apiKey = document.getElementById('auth_apikey')?.value.trim() || '';
+                if (apiKey) {
+                    headers['x-sn-apikey'] = apiKey;
+                }
+            } else if (authType === 'hmac') {
+                const keyId = document.getElementById('auth_hmac_id')?.value.trim() || '';
+                const secret = document.getElementById('auth_hmac_secret')?.value.trim() || '';
+                if (secret) {
+                    const signature = await computeHmacSha256(secret, payloadRaw || url);
+                    headers['x-sn-hmac-signature'] = signature;
+                    if (keyId) headers['x-sn-hmac-key-id'] = keyId;
+                }
+            } else if (authType === 'session') {
+                const userToken = document.getElementById('auth_usertoken')?.value.trim() || '';
+                if (userToken) {
+                    headers['X-UserToken'] = userToken;
+                }
+            } else if (authType === 'oidc') {
+                const oidcToken = document.getElementById('auth_oidc_token')?.value.trim() || '';
+                if (oidcToken) {
+                    headers['Authorization'] = `Bearer ${oidcToken}`;
+                }
+            }
+
+            const fetchOptions = {
+                method: method,
+                headers: headers
+            };
+
+            if (['POST', 'PUT', 'PATCH'].includes(method) && payloadRaw) {
+                try {
+                    JSON.parse(payloadRaw);
+                    fetchOptions.body = payloadRaw;
+                } catch (parseErr) {
+                    responseBox.textContent = `JSON Syntax Error in Request Body:\n${parseErr.message}`;
+                    return;
+                }
+            }
+
+            setConnectionStatus('connecting', 'Connecting...');
+            responseBox.textContent = `Dispatching ${method} request to ${url}...`;
+
+            const startTime = performance.now();
+
+            try {
+                const res = await fetch(url, fetchOptions);
+                const durationMs = Math.round(performance.now() - startTime);
+                const rawResponse = await res.text();
+
+                let responseData;
+                try {
+                    responseData = JSON.parse(rawResponse);
+                } catch {
+                    responseData = rawResponse;
+                }
+
                 setConnectionStatus('connected', 'Connected');
+
                 const logEntry = {
                     id: 'req_' + Math.random().toString(36).substr(2, 6),
                     timestamp: new Date().toISOString(),
-                    method,
-                    url,
-                    authType,
-                    status: 201,
-                    statusText: "Created",
-                    response: {
-                        result: {
-                            sys_id: "sys_id_" + Math.random().toString(36).substr(2, 10),
-                            number: "INC00" + Math.floor(1000 + Math.random() * 9000),
-                            state: "1",
-                            priority: "2",
-                            short_description: "Network latency issue reported in manufacturing zone",
-                            sys_created_on: new Date().toISOString()
-                        }
-                    }
+                    duration_ms: durationMs,
+                    method: method,
+                    url: url,
+                    authType: authType,
+                    status: res.status,
+                    statusText: res.statusText,
+                    response: responseData
                 };
+
                 dbState.outbound_logs.unshift(logEntry);
+                persistDbState();
                 responseBox.textContent = JSON.stringify(logEntry, null, 2);
-            }, 600);
+
+            } catch (err) {
+                const durationMs = Math.round(performance.now() - startTime);
+                setConnectionStatus('connected', 'Connected');
+
+                const errorEntry = {
+                    id: 'err_' + Math.random().toString(36).substr(2, 6),
+                    timestamp: new Date().toISOString(),
+                    duration_ms: durationMs,
+                    method: method,
+                    url: url,
+                    authType: authType,
+                    status: 0,
+                    statusText: 'Network / CORS Blocked',
+                    error: err.message,
+                    hint: 'Verify the endpoint URL is reachable and ServiceNow CORS Rules allow requests from this origin.'
+                };
+
+                dbState.outbound_logs.unshift(errorEntry);
+                persistDbState();
+                responseBox.textContent = JSON.stringify(errorEntry, null, 2);
+            }
         }
 
-        // Inbound Webhook Simulators
+        // Inbound Webhook Listener & Policy Verification
         function toggleInboundAuthFields() {
             const val = document.getElementById('inboundAuthType').value;
             document.getElementById('inboundAuthDetails').style.display = (val === 'none') ? 'none' : 'block';
@@ -1251,31 +1376,39 @@
 
         function simulateIncomingWebhook() {
             const authType = document.getElementById('inboundAuthType').value;
+            const secretVal = document.getElementById('inboundSecret')?.value.trim() || '';
             const logBox = document.getElementById('inboundLogs');
             
             setConnectionStatus('connecting', 'Receiving...');
             setTimeout(() => {
                 setConnectionStatus('connected', 'Connected');
+                const isAuthorized = (authType === 'none') ? true : (secretVal.length > 0);
                 const event = {
                     eventId: "evt_" + Math.random().toString(36).substr(2, 9),
                     timestamp: new Date().toISOString(),
                     authPolicy: authType,
-                    authVerified: authType === 'none' ? true : Math.random() > 0.1,
-                    payload: {
+                    status: isAuthorized ? 200 : 401,
+                    authVerified: isAuthorized,
+                    payload: isAuthorized ? {
                         source: "ServiceNow Table API",
                         table: "incident",
                         sys_id: "a1b2c3d4e5f6",
                         state: "In Progress",
                         assigned_to: "Network Operations Center"
+                    } : {
+                        error: "Unauthorized",
+                        message: "Missing expected client token or credential for configured policy."
                     }
                 };
                 dbState.inbound_events.unshift(event);
+                persistDbState();
                 logBox.textContent = JSON.stringify(dbState.inbound_events, null, 2);
-            }, 500);
+            }, 300);
         }
 
         function clearInboundLogs() {
             dbState.inbound_events = [];
+            persistDbState();
             document.getElementById('inboundLogs').textContent = "// Log stream cleared.";
         }
 
@@ -1286,8 +1419,8 @@
 
         function resetDatabaseState() {
             dbState = { outbound_logs: [], inbound_events: [] };
+            persistDbState();
             refreshDatabaseView();
-            alert("Datastore reset to empty baseline.");
         }
     </script>
 </body>
